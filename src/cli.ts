@@ -84,6 +84,7 @@ if (!tunnels.length) {
   process.exit(1);
 } else {
   const logger = createConsoleLogger(options.log);
+  logger.info(`[nora-link] ${name} v${version}`);
   new Client({
     hostname: options.host,
     secure: !options.nonSecure,
