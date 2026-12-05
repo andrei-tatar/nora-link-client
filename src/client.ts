@@ -7,6 +7,7 @@ import {
   concat,
   concatMap,
   delay,
+  endWith,
   filter,
   finalize,
   first,
@@ -19,6 +20,7 @@ import {
   share,
   startWith,
   switchMap,
+  takeUntil,
   takeWhile,
   tap,
   throwError,
@@ -37,6 +39,15 @@ import { MessageTypes } from "./const";
 import { Logger } from "./logger";
 import { goIdleAndWaitForSignal } from "./firebase";
 import { randomBytes } from "node:crypto";
+
+const HANDSHAKE_TIMEOUT_MS = 15_000;
+const HEARTBEAT_INTERVAL_MS = 15_000;
+/** max time to wait for the local service to start answering (after the last request byte) */
+const RESPONSE_TIMEOUT_MS = 60_000;
+/** max time an established http/ws stream may go without any data in either direction */
+const STREAM_IDLE_TIMEOUT_MS = 10 * 60_000;
+const WATCHDOG_INTERVAL_MS = 5_000;
+const STREAM_DONE = 0;
 
 export interface TunnelOptions {
   subdomain: string;
@@ -89,9 +100,29 @@ export class Client {
     const ws = new WebSocket(`${protocol}://${hostname}/api/tunnel?${qs}`, {
       headers,
       followRedirects: true,
+      // don't hang forever in "connecting" if the server accepts TCP but never answers the upgrade
+      handshakeTimeout: HANDSHAKE_TIMEOUT_MS,
+    });
+
+    // Detect half-open connections (e.g. internet/router outage where the server's FIN/RST is lost).
+    // Without this the client stays "connected" forever on a dead socket, since it never writes
+    // anything unless the server sends a request first.
+    let heartbeat: NodeJS.Timeout | undefined;
+    let pongReceived = true;
+    ws.on("pong", () => {
+      pongReceived = true;
     });
 
     ws.on("open", () => {
+      heartbeat = setInterval(() => {
+        if (!pongReceived) {
+          observer.error(new Error("heartbeat timeout, no pong from server"));
+          ws.terminate();
+          return;
+        }
+        pongReceived = false;
+        ws.ping();
+      }, HEARTBEAT_INTERVAL_MS);
       observer.next(ws);
     });
     ws.on("error", (err) => {
@@ -99,7 +130,10 @@ export class Client {
     });
     ws.on("close", () => observer.complete());
 
-    return () => ws.close();
+    return () => {
+      clearInterval(heartbeat);
+      ws.close();
+    };
   }).pipe(share({ connector: () => new ReplaySubject(1) }));
 
   private data$ = this.server$.pipe(
@@ -277,6 +311,8 @@ export class Client {
     send: (type: string, msg?: Buffer) => Observable<never>;
   }) {
     const { url, subdomain, method, headers } = options;
+    // ws only: whether the browser already got the upgrade response (decides how to fail)
+    let wsHeadSent = false;
 
     return new Observable<never>((reqObserver) => {
       this.options.logger?.trace(`[nora-link] START ${type} ${method} ${url}`);
@@ -306,21 +342,82 @@ export class Client {
 
       req.on("error", (err) => reqObserver.error(err));
 
+      // The server never tells us when the browser goes away, so bound how long a request can
+      // wait for the local service to answer, and how long an established stream can sit idle.
+      let responded = false;
+      let responseComplete = false;
+      let upgradedSocket: Socket | undefined;
+      let lastActivity = Date.now();
+      const touch = () => {
+        lastActivity = Date.now();
+      };
+      const watchdog = setInterval(() => {
+        const idleMs = Date.now() - lastActivity;
+        if (!responded && idleMs > RESPONSE_TIMEOUT_MS) {
+          reqObserver.error(
+            new Error(
+              `no response from ${tunnel.url} within ${RESPONSE_TIMEOUT_MS / 1000}s`,
+            ),
+          );
+        } else if (responded && idleMs > STREAM_IDLE_TIMEOUT_MS) {
+          reqObserver.error(
+            new Error(
+              `stream idle for more than ${STREAM_IDLE_TIMEOUT_MS / 1000}s`,
+            ),
+          );
+        }
+      }, WATCHDOG_INTERVAL_MS);
+
+      let handle$: Observable<never>;
+
       if (type === "ws") {
         req.flushHeaders();
 
-        const handleUpgrade$ = new Observable<{
-          res: IncomingMessage;
-          socket: Socket;
-        }>((observer) => {
-          const handler = (res: IncomingMessage, socket: Socket) => {
-            observer.next({ res, socket });
+        const upgradeOrResponse$ = new Observable<
+          | { kind: "upgrade"; res: IncomingMessage; socket: Socket }
+          | { kind: "response"; res: IncomingMessage }
+        >((observer) => {
+          const upgradeHandler = (res: IncomingMessage, socket: Socket) => {
+            observer.next({ kind: "upgrade", res, socket });
             observer.complete();
           };
-          req.once("upgrade", handler);
-          return () => req.off("upgrade", handler);
-        }).pipe(
-          concatMap(({ res, socket }) => {
+          // the local service refused the upgrade (404, 401, ...)
+          const responseHandler = (res: IncomingMessage) => {
+            observer.next({ kind: "response", res });
+            observer.complete();
+          };
+          req.once("upgrade", upgradeHandler);
+          req.once("response", responseHandler);
+          return () => {
+            req.off("upgrade", upgradeHandler);
+            req.off("response", responseHandler);
+          };
+        });
+
+        handle$ = upgradeOrResponse$.pipe(
+          concatMap((v) => {
+            responded = true;
+            touch();
+
+            if (v.kind === "response") {
+              const { res } = v;
+              res.on("error", () => {});
+              res.resume();
+              wsHeadSent = true;
+              return concat(
+                send(
+                  MessageTypes.DATA,
+                  Buffer.from(
+                    `HTTP/1.1 ${res.statusCode} ${res.statusMessage}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
+                  ),
+                ),
+                send(MessageTypes.END),
+              );
+            }
+
+            const { res, socket } = v;
+            upgradedSocket = socket;
+
             const tx$ = new Observable<Observable<void>>((observer) => {
               const head = [
                 `HTTP/${res.httpVersion} ${res.statusCode} ${res.statusMessage}`,
@@ -328,24 +425,24 @@ export class Client {
                 "",
                 "",
               ].join("\r\n");
+              wsHeadSent = true;
               observer.next(send(MessageTypes.DATA, Buffer.from(head)));
 
               socket.on("data", (data) => {
+                touch();
                 observer.next(send(MessageTypes.DATA, Buffer.from(data)));
               });
 
-              socket.once("end", () => {
+              // `close` also covers the local service dropping the connection without a FIN
+              socket.once("close", () => {
                 observer.next(send(MessageTypes.END));
-
-                //TODO: don't really like this:
-                reqObserver.complete();
+                observer.complete();
               });
 
-              socket.once("error", (err) => {
+              // `on`, not `once`: a late error after teardown must not become an uncaught exception
+              socket.on("error", (err) => {
                 observer.error(err);
               });
-
-              return () => socket.end();
             }).pipe(
               concatMap((obs) => obs),
               ignoreElements(),
@@ -355,36 +452,40 @@ export class Client {
               concatMap(
                 ({ type, msg }) =>
                   new Observable<number>((observer) => {
+                    touch();
                     switch (type) {
-                      case "data":
+                      case MessageTypes.DATA:
                         socket.write(msg, (err) => {
                           err ? observer.error(err) : observer.complete();
                         });
                         break;
 
-                      case "end":
+                      case MessageTypes.END:
                         socket.end(() => observer.next(1));
+                        break;
+
+                      default:
+                        observer.complete();
                         break;
                     }
                   }),
               ),
               takeWhile((_) => false),
               ignoreElements(),
-              finalize(() => {
-                //TODO: don't really like this:
-                reqObserver.complete();
-              }),
             );
 
-            return merge(tx$, rx$);
+            // done as soon as either side ends; tx$ completes only after END was sent
+            return merge(
+              tx$.pipe(endWith(STREAM_DONE)),
+              rx$.pipe(endWith(STREAM_DONE)),
+            ).pipe(
+              takeWhile((v) => v !== STREAM_DONE),
+              ignoreElements(),
+            );
           }),
         );
-
-        return handleUpgrade$.subscribe(reqObserver);
-      }
-
-      if (type === "http") {
-        const handleResponse$ = new Observable<IncomingMessage>((observer) => {
+      } else {
+        const response$ = new Observable<IncomingMessage>((observer) => {
           const handler = (res: IncomingMessage) => {
             observer.next(res);
             observer.complete();
@@ -395,6 +496,9 @@ export class Client {
           concatMap(
             (res) =>
               new Observable<Observable<void>>((observer) => {
+                responded = true;
+                touch();
+
                 const head$ = send(
                   MessageTypes.HEAD,
                   Buffer.from(
@@ -406,16 +510,19 @@ export class Client {
                 );
                 observer.next(head$);
 
-                const dataHandler = (data: Buffer) =>
+                const dataHandler = (data: Buffer) => {
+                  touch();
                   observer.next(send(MessageTypes.DATA, data));
+                };
                 res.on("data", dataHandler);
 
                 res.once("end", () => {
+                  responseComplete = true;
                   observer.next(send(MessageTypes.END));
                   observer.complete();
                 });
 
-                res.once("error", (err) => {
+                res.on("error", (err) => {
                   observer.error(err);
                 });
 
@@ -430,6 +537,7 @@ export class Client {
           concatMap(
             ({ type, msg }) =>
               new Observable<number>((observer) => {
+                touch();
                 switch (type) {
                   case MessageTypes.DATA:
                     req.write(msg, (err) => {
@@ -440,6 +548,10 @@ export class Client {
                   case MessageTypes.END:
                     req.end(() => observer.next(1));
                     break;
+
+                  default:
+                    observer.complete();
+                    break;
                 }
               }),
           ),
@@ -447,13 +559,46 @@ export class Client {
           ignoreElements(),
         );
 
-        return merge(handleResponse$, rx$).subscribe(reqObserver);
+        // done once the whole response was sent back, even if the request body never got an END
+        handle$ = merge(response$.pipe(endWith(STREAM_DONE)), rx$).pipe(
+          takeWhile((v) => v !== STREAM_DONE),
+          ignoreElements(),
+        );
       }
 
-      return () => req.end();
+      const subscription = handle$
+        .pipe(
+          // not sent by the server yet, but honour it if it ever is
+          takeUntil(data$.pipe(filter((m) => m.type === MessageTypes.CLOSE))),
+        )
+        .subscribe(reqObserver);
+
+      return () => {
+        clearInterval(watchdog);
+        subscription.unsubscribe();
+        upgradedSocket?.destroy();
+        // keep the socket for keep-alive reuse only if the exchange finished cleanly
+        if (type === "ws" || !responseComplete || !req.writableEnded) {
+          req.destroy();
+        }
+      };
     }).pipe(
       catchError((err) => {
         this.options.logger?.warn(`[nora-link] error handling request: ${err}`);
+        if (type === "ws") {
+          // the server ignores err-502 on ws streams, it only understands raw data + end
+          return concat(
+            wsHeadSent
+              ? EMPTY
+              : send(
+                  MessageTypes.DATA,
+                  Buffer.from(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                  ),
+                ),
+            send(MessageTypes.END),
+          );
+        }
         return send(MessageTypes.BADGATEWAY);
       }),
       finalize(() => {
