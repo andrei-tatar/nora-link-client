@@ -23,6 +23,42 @@ Or you can create multiple tunnels to different apps:
 
 `npx @nora-link/client -f "app|app1.local:1234" -f "test|app2.local:1234" -k [your-api-key]`
 
+## Running with Docker Compose
+
+To keep the client running in the background and have it restart with your machine, you can use the official Node.js image with a `docker-compose.yml` like this:
+
+```yaml
+services:
+  noralink:
+    image: node:lts-alpine
+    container_name: nora-link
+    restart: unless-stopped
+    # use the host network so the client can reach your LAN hostnames and IPs
+    network_mode: host
+    command:
+      - npx
+      - --yes
+      - "@nora-link/client"
+      - -k
+      - ${NORALINK_API_KEY}
+      - -f
+      - app|My App|internal-server.local:1234
+      - nas|NAS|192.168.1.10:8080
+      - dashboard|Dashboard|192.168.1.20:1880/ui
+      # prefix with `trust!` for https servers with a self-signed certificate
+      - router|Router|trust!https://192.168.1.1
+```
+
+Put your API key in a `.env` file next to `docker-compose.yml`, so it stays out of the compose file:
+
+```
+NORALINK_API_KEY=your-api-key
+```
+
+Then start it with `docker compose up -d` and follow the logs with `docker compose logs -f noralink`.
+
+`npx --yes` downloads the latest version of the client every time the container starts, so a `docker compose restart noralink` is enough to update. To stay on a major version and avoid breaking changes, use `"@nora-link/client@2"` instead.
+
 ## Accessing the tunnel
 
 You can acess the tunnel by navigating to [https://noralink.eu/home](https://noralink.eu/home) and clicking the card corresponding your tunnel, or by going directly to the subdomain associated to your tunnerl. Eg: [https://app.noralink.eu](https://app.noralink.eu).
@@ -31,26 +67,29 @@ You can acess the tunnel by navigating to [https://noralink.eu/home](https://nor
 ## Available subdomains
 
 Currently only a subset of subdomains are available to use with your own tunnels, from the following:
+- `admin`
+- `api`
+- `app`
+- `cnc`
+- `control`
+- `dashboard`
 - `ev`
 - `evse`
-- `mower`
-- `zigbee-garage`
-- `cnc`
-- `nodered-living`
-- `zigbee-home`
-- `zigbee`
-- `nas`
-- `music`
-- `test`
-- `smarthome`
-- `nodered`
-- `my`
 - `home`
-- `control`
-- `api`
-- `admin`
-- `app`
-- `dashboard`
+- `hooks`
+- `mower`
+- `music`
+- `my`
+- `nas`
+- `nodered`
+- `nodered-living`
+- `router`
+- `rtcm`
+- `smarthome`
+- `test`
+- `zigbee`
+- `zigbee-garage`
+- `zigbee-home`
 
 If you want a new subdomain, add a request here: [Request a new subdomain thread](https://github.com/andrei-tatar/nora-link-client/issues/1).
 
